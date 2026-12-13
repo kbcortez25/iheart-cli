@@ -62,6 +62,16 @@ def _print_error(msg):
 	))
 
 
+def _parse_choice(value, size):
+	"""Return a valid zero-based choice, or ``None`` for invalid input."""
+	if not isinstance(value, str) or not value.isdecimal():
+		return None
+	choice = int(value)
+	if choice < 0 or choice >= size:
+		return None
+	return choice
+
+
 
 
 
@@ -97,27 +107,33 @@ class iHeart(object):
 			self.user = user
 
 	def search(self, keyword, category=None, startIndex=0):
-		if category is None: category = self.ARTISTS
-		self._ensure_login()
-		search_res = iheart_client.isearch(keyword, startIndex=startIndex)
-		results = search_res.get('results') if isinstance(search_res, dict) else None
-		if not isinstance(results, dict) or category not in results:
-			raise ValueError("Search response did not contain '{}' results".format(category))
+		if category is None:
+			category = self.ARTISTS
 
-		if category==self.STATIONS:
+		if category == self.STATIONS:
 			station_class = iHeartLiveStation
-		elif category==self.ARTISTS:
+		elif category == self.ARTISTS:
 			station_class = iHeartArtistStation
-		elif category==self.TRACKS:
+		elif category == self.TRACKS:
 			station_class = iHeartSongStation
 		else:
 			# return search_res['results'][category]
-				raise NotImplementedError("'{}' not implemented yet".format(category))
+			raise NotImplementedError("'{}' not implemented yet".format(category))
+
+		self._ensure_login()
+		search_res = iheart_client.isearch(keyword, startIndex=startIndex)
+		results = search_res.get('results') if isinstance(search_res, dict) else None
+		category_results = results.get(category) if isinstance(results, dict) else None
+		if not isinstance(category_results, list):
+			raise ValueError("Search response did not contain '{}' results".format(category))
 
 		out = []
-		for result in results[category]:
-			result['user_id'] = self.user_id
-			out.append(station_class(result))
+		for result in category_results:
+			if not isinstance(result, dict):
+				raise ValueError("Search response contained an invalid '{}' result".format(category))
+			station_data = dict(result)
+			station_data['user_id'] = self.user_id
+			out.append(station_class(station_data))
 		return out
 
 
@@ -306,11 +322,13 @@ class iHeart_CLI(iHeart):
 			if choice == 'b':
 				return None
 			if choice == '':
-				choice = 0 # default choice
-			elif not choice or not choice.isnumeric() or int(choice)>=len(pl_names):
+				choice_index = 0 # default choice
+			else:
+				choice_index = _parse_choice(choice, len(pl_names))
+			if choice_index is None:
 				_print_error("Invalid choice!")
 				raise Exception("Invalid choice!")
-			return self.get_playlist_as_station(playlist_name=pl_names[int(choice)])
+			return self.get_playlist_as_station(playlist_name=pl_names[choice_index])
 		except Exception as e:
 			if self._debug: print(e)
 			return None
@@ -380,6 +398,17 @@ class iHeart_CLI(iHeart):
 			return None
 
 
+	def _stop_station(self, station):
+		"""Stop a station without masking the error that triggered cleanup."""
+		if station is None:
+			return
+		try:
+			station.stop()
+		except Exception:
+			if self._debug:
+				traceback.print_exc()
+
+
 	def search_stations(self, category, keyword=None):
 		try:
 			if keyword is None:
@@ -411,7 +440,7 @@ class iHeart_CLI(iHeart):
 				cur_st_len = len(self.station_list)
 				if new_search:
 					try:
-						to_print = getter(cur_st_len)
+						to_print = list(getter(cur_st_len) or [])
 					except Exception as e:
 						_print_error("Search failed: {}".format(e))
 						if self._debug:
@@ -445,13 +474,15 @@ class iHeart_CLI(iHeart):
 				if choice == 'b':
 					return None
 				if choice == '' and not is_playing:
-					choice = 0 # default choice if not playing anything
+					choice_index = 0 # default choice if not playing anything
 				elif choice == 'm' and new_search:
 					continue # calls getter again
-				elif not choice or not choice.isnumeric() or int(choice)>=len(self.station_list):
+				else:
+					choice_index = _parse_choice(choice, len(self.station_list))
+				if choice_index is None:
 					_print_error("Invalid choice!")
 					raise Exception("Invalid choice!")
-				return self.station_list[int(choice)]
+				return self.station_list[choice_index]
 		except Exception as e:
 			if self._debug: print(e)
 		return None
@@ -473,10 +504,11 @@ class iHeart_CLI(iHeart):
 			choice = input("Choice (b back): ").strip().lower()
 			if choice == 'b':
 				return None
-			if not choice or not choice.isnumeric() or int(choice)>=len(pl_names):
+			choice_index = _parse_choice(choice, len(pl_names))
+			if choice_index is None:
 				_print_error("Invalid choice!")
 				raise Exception("Invalid choice!")
-			elif int(choice)==len(pl_names)-1:
+			elif choice_index == len(pl_names)-1:
 				new_pl = input("Name the new playlist: ").strip()
 				if new_pl:
 					separators = {os.path.sep, os.path.altsep, '/', '\\'} - {None}
@@ -488,7 +520,7 @@ class iHeart_CLI(iHeart):
 				else:
 					_print_error("No playlist name provided!")
 			else:
-				pl = pl_names[int(choice)]
+				pl = pl_names[choice_index]
 				self.store.add_to_playlist(playlist_name=pl, track=self.station)
 				print(app_msg_color("+ {}".format(pl)))
 
@@ -563,10 +595,11 @@ class iHeart_CLI(iHeart):
 			choice = input("Choice (b back): ").strip().lower()
 			if choice == 'b':
 				return None
-			if not choice or not choice.isnumeric() or int(choice)>=len(self.station.track_list):
+			choice_index = _parse_choice(choice, len(self.station.track_list))
+			if choice_index is None:
 				_print_error("Invalid choice!")
 				raise Exception("Invalid choice!")
-			self.station.jump_to(int(choice))
+			self.station.jump_to(choice_index)
 		except Exception as e:
 			if self._debug: print(e)
 
@@ -586,8 +619,7 @@ class iHeart_CLI(iHeart):
 		try:
 			while True:
 				if new_station is not None:
-					if self.station is not None:
-						self.station.stop()
+					self._stop_station(self.station)
 					self.station = new_station
 					new_station = None
 					continue # This will restart the while loop to make sure everything is setup correctly
@@ -636,7 +668,7 @@ class iHeart_CLI(iHeart):
 
 					elif cmd == 'back-to-menu':
 						self.station.show_time(False)
-						self.station.stop()
+						self._stop_station(self.station)
 						self.station = None
 						input_category, search_term = None, None
 						break
@@ -715,9 +747,9 @@ class iHeart_CLI(iHeart):
 				traceback.print_exc()
 			raise
 		finally:
-			if self.station is not None:
-				self.station.stop()
-				self.station = None
+			station = self.station
+			self.station = None
+			self._stop_station(station)
 
 
 

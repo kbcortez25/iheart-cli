@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import iheart.player as player_module
-from iheart.__main__ import iHeart, iHeart_CLI, main
+from iheart.__main__ import iHeart, iHeart_CLI, _parse_choice, main
 from iheart.conf import _get_directories
 
 
@@ -174,6 +174,30 @@ class CliActionsTests(unittest.TestCase):
              patch("iheart.__main__.iheart_client.isearch", return_value={"results": {}}):
             with self.assertRaises(ValueError):
                 radio.search("missing", category=iHeart.TRACKS)
+
+    def test_search_does_not_mutate_api_result(self):
+        radio = iHeart("unused.uuid")
+        result = {"id": "42", "title": "Song", "artistName": "Artist", "artistId": "7"}
+        with patch("iheart.__main__.iheart_client.ilogin", return_value={"profileId": "1"}), \
+             patch("iheart.__main__.iheart_client.isearch", return_value={"results": {"tracks": [result]}}):
+            radio.search("song", category=iHeart.TRACKS)
+
+        self.assertNotIn("user_id", result)
+
+    def test_choice_parser_rejects_non_decimal_numeric_strings(self):
+        self.assertEqual(_parse_choice("1", 3), 1)
+        self.assertIsNone(_parse_choice("²", 3))
+        self.assertIsNone(_parse_choice("3", 3))
+
+    def test_search_accepts_generator_results(self):
+        station = SimpleNamespace(name="Station")
+        self.cli.station_list = []
+        with patch("builtins.input", return_value="0"):
+            result = self.cli.list_current_stations(
+                getter=lambda start: (item for item in [station])
+            )
+
+        self.assertIs(result, station)
 
     def test_empty_search_result_does_not_prompt_for_selection(self):
         output = io.StringIO()
