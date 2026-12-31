@@ -165,9 +165,9 @@ class Track(object):
 
 	def __str__(self):
 		s = '''Track: "{}" by "{}" on "{}"'''.format(
-			Colors.colorize(self.name, Colors.YELLOW, bold=True),
-			Colors.colorize(self.artist, Colors.LIGHT_BLUE, bold=True),
-			Colors.colorize(self.album, Colors.GREEN, bold=True),
+			Colors.colorize(self.name or "Unknown title", Colors.YELLOW, bold=True),
+			Colors.colorize(self.artist or "Unknown artist", Colors.LIGHT_BLUE, bold=True),
+			Colors.colorize(self.album or "Unknown album", Colors.GREEN, bold=True),
 		)
 		if self.version:
 			s += " [" + Colors.colorize(self.version, Colors.RED, bold=True) + "]"
@@ -220,9 +220,9 @@ class TrackListStation(Station):
 	def _end_reached_cb(self, event): # overridden
 		self._play_next()
 
-	def _play_next(self):
-		if self.repeat == False:
-			# go to the next track only if not in repeat mode
+	def _play_next(self, advance=False):
+		# Repeat applies to automatic playback, not explicit skips or jumps.
+		if advance or not self.repeat or self.current_track is None:
 			self.current_track = next(self._track_generator)
 			self.mrl = self.current_track.mrl
 
@@ -247,7 +247,7 @@ class TrackListStation(Station):
 	def forward(self):
 		player = self.get_player()
 		player.stop() # calling .stop() is not required here, but it makes sense and doesn't hurt
-		self._play_next()
+		self._play_next(advance=True)
 
 
 

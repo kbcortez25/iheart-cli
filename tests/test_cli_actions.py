@@ -5,10 +5,13 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from iheart.__main__ import ExitException, getch, iHeart_CLI, iHeart, _parse_choice, main
+from iheart.colors import Colors
+from iheart.stations import Station, iHeartLiveStation
+from iheart.stations.base import Track
 import iheart.player as player_module
-from iheart.__main__ import iHeart, iHeart_CLI, _parse_choice, main
 from iheart.conf import _get_directories
 
 
@@ -188,6 +191,7 @@ class CliActionsTests(unittest.TestCase):
         self.assertEqual(_parse_choice("1", 3), 1)
         self.assertIsNone(_parse_choice("²", 3))
         self.assertIsNone(_parse_choice("3", 3))
+        self.assertIsNone(_parse_choice("9" * 5000, 3))
 
     def test_search_accepts_generator_results(self):
         station = SimpleNamespace(name="Station")
@@ -222,3 +226,170 @@ class CliActionsTests(unittest.TestCase):
                 main()
 
         self.assertEqual(raised.exception.code, 2)
+
+
+class NavigationTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.config = ConfigStub(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.cli = iHeart_CLI(self.config)
+
+    def start_playlist(self, count=2):
+        for i in range(count):
+            self.cli.store.add_to_playlist("Morning", {
+                "__id__": i, "streamUrl": "https://example.test/{}".format(i),
+                "content": {"id": i, "title": str(i), "artistName": "Artist", "albumName": "Album"},
+            })
+        playlist = self.cli.get_playlist_as_station("Morning")
+        self.cli.station = playlist
+        self.cli.store.update_last_played(playlist)
+        # Exercise the real playlist iterator without starting VLC.
+        playlist.get_player = Mock()
+        with patch.object(Station, "play"):
+            playlist.play()
+        return playlist
+
+    def test_end_of_results_still_allows_selection(self):
+        stations = [SimpleNamespace(name=name) for name in ("First", "Second")]
+        getter = Mock(side_effect=[stations, []])
+        with patch("builtins.input", side_effect=["m", "1"]):
+            selected = self.cli.list_current_stations(getter)
+        self.assertIs(selected, stations[1])
+        self.assertEqual([call.args[0] for call in getter.call_args_list], [0, 2])
+
+    def test_explicit_search_for_b_is_not_a_back_command(self):
+        station = SimpleNamespace(name="B")
+        with patch.object(self.cli, "search", return_value=[station]), patch("builtins.input", return_value=""):
+            self.assertIs(self.cli.search_stations(iHeart.ARTISTS, "B"), station)
+        with patch.object(self.cli, "search") as search, patch("builtins.input", return_value="b"):
+            self.assertIsNone(self.cli.search_stations(iHeart.ARTISTS))
+            search.assert_not_called()
+
+    def test_missing_track_metadata_prints_with_color(self):
+        track = Track({"streamUrl": "https://example.test", "content": {"id": 1}})
+        with patch.object(Colors, "DISABLED", False):
+            self.assertIn("Unknown artist", str(track))
+
+    def test_cancelled_menu_keeps_live_stream_paused(self):
+        station = iHeartLiveStation({"id": 1, "name": "Live"})
+        self.cli.station = station
+        station.is_playing = Mock(side_effect=[True, True, False, False])
+        station.toggle_pause = Mock()
+        station.show_time = Mock()
+        station.play = Mock(side_effect=AssertionError("stream restarted"))
+        with patch.object(self.cli, "get_command", side_effect=["pause-play", "choose-live-preset", "exit"]), \
+             self.assertRaises(ExitException):
+            self.cli.run_cli()
+        station.toggle_pause.assert_called_once_with(True)
+        station.play.assert_not_called()
+
+    def test_browsing_presets_preserves_last_search(self):
+        self.cli.station_list = [SimpleNamespace(name="Search result")]
+        self.cli.store.save_live_preset(iHeartLiveStation({"id": 1, "name": "Preset"}))
+        with patch("builtins.input", return_value="b"):
+            self.assertIsNone(self.cli.choose_live_preset())
+        self.assertEqual(self.cli.list_current_stations().name, "Search result")
+
+    def test_resume_uses_saved_playlist_after_deletion(self):
+        self.start_playlist()
+        with patch("builtins.input", return_value="y"), patch.object(Station, "play"):
+            self.cli.delete_from_playlist()
+            resumed = iHeart_CLI(self.config).choose_last_played()
+        self.assertEqual([track.id for track in resumed.track_list], [1])
+
+    def test_empty_playlist_cannot_be_resumed(self):
+        self.start_playlist(count=1)
+        with patch("builtins.input", return_value="y"):
+            self.cli.delete_from_playlist()
+            self.assertIsNone(iHeart_CLI(self.config).choose_last_played())
+
+    def test_failed_playback_after_deletion_keeps_queue_in_sync(self):
+        playlist = self.start_playlist()
+        with patch("builtins.input", return_value="y"), patch.object(Station, "play", side_effect=TimeoutError):
+            self.cli.delete_from_playlist()
+        self.assertIsNone(self.cli.station)
+        self.assertEqual([track.id for track in playlist.track_list], [1])
+        self.assertEqual(list(self.cli.store.get_playlists()["Morning"]), ["1"])
+        self.assertIn("Could not play the next track", self.output.getvalue())
+
+    def test_track_change_during_confirmation_does_not_delete_next_song(self):
+        playlist = self.start_playlist()
+        def confirm(prompt):
+            playlist.forward()
+            return "y"
+        with patch("builtins.input", side_effect=confirm), patch.object(Station, "play"):
+            self.cli.delete_from_playlist()
+        self.assertEqual(list(self.cli.store.get_playlists()["Morning"]), ["0", "1"])
+        self.assertEqual(playlist.now_playing_id, 1)
+
+    def test_repeat_allows_manual_next_and_jump(self):
+        playlist = self.start_playlist()
+        playlist.toggle_repeat()
+        with patch.object(Station, "play"):
+            playlist.forward()
+            self.assertEqual(playlist.now_playing_id, 1)
+            playlist.jump_to(0)
+            self.assertEqual(playlist.now_playing_id, 0)
+            playlist._end_reached_cb(None)
+            self.assertEqual(playlist.now_playing_id, 0)
+        self.assertTrue(playlist.repeat)
+
+    def test_shuffle_keeps_current_track_at_head_of_queue(self):
+        playlist = self.start_playlist()
+        with patch("iheart.stations.playlist.random.shuffle", side_effect=lambda queue: queue.reverse()), \
+             patch.object(Station, "play"):
+            playlist.toggle_shuffle()
+            playlist.forward()
+        self.assertEqual(playlist.now_playing_id, 1)
+
+    def test_list_and_jump_use_same_track_numbers(self):
+        playlist = self.start_playlist()
+        playlist.show_time = Mock()
+        with patch.object(self.cli, "get_command", side_effect=["list-playlist-tracks", "exit"]), \
+             self.assertRaises(ExitException):
+            self.cli.run_cli()
+        self.assertIn("0. " + str(playlist.track_list[0]), self.output.getvalue())
+
+    def test_normal_quit_cleans_up_without_debug_traceback(self):
+        playlist = self.start_playlist()
+        playlist.get_player().stop.reset_mock()
+        self.cli._debug = True
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), patch("iheart.__main__.getch", return_value="q"), \
+             self.assertRaises(ExitException):
+            self.cli.run_cli()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertIsNone(self.cli.station)
+        playlist.get_player().stop.assert_called_once_with()
+
+    def test_stop_clears_pause_before_replaying_same_stream(self):
+        player = player_module.VLCPlayer("example")
+        player._paused = True
+        player.stop()
+        self.assertFalse(player.is_paused())
+
+    def test_eof_and_interrupt_end_command_loop(self):
+        for key in ("", b"", "\x03", b"\x03", "\x04"):
+            with self.subTest(key=key), patch("iheart.__main__.getch", return_value=key):
+                self.assertEqual(self.cli.get_command(), "exit")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX terminal handling")
+    def test_redirected_input_exits_at_eof(self):
+        with patch("sys.stdin", io.StringIO("p")):
+            self.assertEqual(self.cli.get_command(), "pause-play")
+            self.assertEqual(self.cli.get_command(), "exit")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX terminal handling")
+    def test_read_failure_restores_terminal_and_preserves_exception(self):
+        with patch("sys.stdin") as stdin, patch("termios.tcgetattr", return_value=["saved"]), \
+             patch("tty.setraw"), patch("termios.tcsetattr") as restore:
+            stdin.read.side_effect = OSError("read failed")
+            with self.assertRaisesRegex(OSError, "read failed"):
+                getch()
+            restore.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

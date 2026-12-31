@@ -1,9 +1,10 @@
-import os, sys
+import argparse
+import json
+import os
+import re
+import sys
 import traceback
 from collections import OrderedDict, namedtuple
-import json
-import argparse
-import re
 from datetime import datetime
 
 
@@ -32,14 +33,15 @@ except ImportError:
 	import termios
 	import tty
 	def getch(): # getchar(), getc(stdin)  #PYCHOK flake
+		if not sys.stdin.isatty():
+			return sys.stdin.read(1)
 		fd = sys.stdin.fileno()
 		old = termios.tcgetattr(fd)
 		try:
 			tty.setraw(fd)
-			ch = sys.stdin.read(1)
+			return sys.stdin.read(1)
 		finally:
 			termios.tcsetattr(fd, termios.TCSADRAIN, old)
-			return ch
 
 
 printjson = lambda j: print(json.dumps(j, indent=4, default=str))
@@ -66,7 +68,10 @@ def _parse_choice(value, size):
 	"""Return a valid zero-based choice, or ``None`` for invalid input."""
 	if not isinstance(value, str) or not value.isdecimal():
 		return None
-	choice = int(value)
+	try:
+		choice = int(value)
+	except ValueError: # Python may limit the number of digits in an integer.
+		return None
 	if choice < 0 or choice >= size:
 		return None
 	return choice
@@ -168,8 +173,8 @@ class iHeart_CLI(iHeart):
 		'l': 'list-last-search',
 		's': 'search-station',
 		'c': 'change-category',
-			'v': 'choose-live-preset',
-			'b': 'back-to-menu',
+		'v': 'choose-live-preset',
+		'b': 'back-to-menu',
 		'q': 'exit',
 		' ': 'pause-play', # <SPACEBAR> implied (will not display in help)
 		'\r': 'print-current', # <RETURN> (will not display in help)
@@ -240,6 +245,7 @@ class iHeart_CLI(iHeart):
 			self.CONTROLS['d'] = 'delete-from-playlist' # Delete track from playlist
 		elif isinstance(station, iHeartLiveStation):
 			del self.CONTROLS['r'] # Cannot repeat track in live stations
+			del self.CONTROLS['n'] # Live streams cannot skip ahead
 			self.CONTROLS['+'] = 'save-live-preset'
 		elif isinstance(station, (aNONradio, InternetRadio)):
 			del self.CONTROLS['+'] # Cannot add live stations to playlists
@@ -337,27 +343,44 @@ class iHeart_CLI(iHeart):
 	def choose_live_preset(self):
 		try:
 			presets = self.store.get_live_presets()
-			self.station_list = [self.store.station_from_dict(preset) for preset in presets.values()]
-			if not self.station_list:
+			stations = [self.store.station_from_dict(preset) for preset in presets.values()]
+			if not stations:
 				_print_error("No saved live stations available!")
 				return None
-			return self.list_current_stations(auto_select_single=False)
+			return self._select_station(stations)
 		except Exception as e:
-			if self._debug: print(e)
+			_print_error("Could not load saved live stations: {}".format(e))
+			if self._debug:
+				traceback.print_exc()
 		return None
 
 
 	def choose_last_played(self):
 		last_played = self.store.get_last_played()
-		if not last_played:
+		if not isinstance(last_played, dict) or not last_played:
 			return None
 
-		station_name = last_played.get('name') or last_played.get('__name__') or 'previous station'
-		choice = input("Listen to previously played station '{}' (Y/n): ".format(station_name)).strip().lower()
+		is_playlist = last_played.get('__name__') == LocalPlaylist.__name__
+		if is_playlist:
+			name = last_played.get('name')
+			if not isinstance(name, str) or not self.store.get_playlists().get(name):
+				return None
+
+		station_name = (
+			last_played.get('name')
+			or last_played.get('__name__')
+			or 'previous station'
+		)
+		choice = input(
+			"Listen to previously played station '{}' (Y/n): ".format(station_name)
+		).strip().lower()
 		if choice not in ('', 'y', 'yes'):
 			return None
 
 		try:
+			if is_playlist:
+				# The snapshot in last_played may predate playlist edits.
+				return self.get_playlist_as_station(station_name)
 			return self.store.station_from_dict(last_played)
 		except Exception as e:
 			_print_error("Previously played station is unavailable")
@@ -371,10 +394,18 @@ class iHeart_CLI(iHeart):
 		name = re.sub(
 			r'[^A-Za-z0-9._-]+', '_', str(name)
 		).strip('._') or 'station'
-		stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-		return os.path.join(
+		stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+		path = os.path.join(
 			self.recordings_dir, '{}-{}.mp3'.format(stamp, name)
 		)
+		counter = 1
+		while os.path.exists(path):
+			path = os.path.join(
+				self.recordings_dir,
+				'{}-{}-{}.mp3'.format(stamp, name, counter)
+			)
+			counter += 1
+		return path
 
 
 	def toggle_recording(self):
@@ -413,79 +444,72 @@ class iHeart_CLI(iHeart):
 		try:
 			if keyword is None:
 				keyword = input("Search {} (b back): ".format(self.CATEGORIES[category].name))
-			if keyword.strip().lower() == 'b':
-				return None
+				if keyword.strip().lower() == 'b':
+					return None
 			if not keyword.strip():
 				raise Exception("No keyword provided")
-			return self.list_current_stations(getter=lambda startIndex:self.search(keyword.strip(), category=category, startIndex=startIndex))
+			return self.list_current_stations(
+				getter=lambda startIndex: self.search(
+					keyword.strip(), category=category, startIndex=startIndex
+				)
+			)
 		except Exception as e:
-			if self._debug: print(e)
+			_print_error("Search failed: {}".format(e))
+			if self._debug:
+				traceback.print_exc()
 		return None
 
 
 	def list_current_stations(self, getter=None, auto_select_single=True):
-		'''
-		This method takes an input function 'getter'
-		- the getter must take start index as argument and return a list of stations.
-			this allows for pagination type workflow
-		'''
-		try:
-			new_search = (getter is not None)
-			is_playing = self.station is not None and self.station.is_playing()
-			if new_search:
-				print(app_msg_color("Enter 'm' to list more results."))
-				self.station_list = []
+		"""Browse the last search, or fetch pages starting at the current result count."""
+		if getter is not None:
+			self.station_list = []
+			print(app_msg_color("Enter 'm' to list more results."))
+		elif not self.station_list:
+			_print_error("Nothing found")
+			return None
+		elif len(self.station_list) == 1 and auto_select_single:
+			return self.station_list[0]
+		return self._select_station(self.station_list, getter)
 
-			while True:
-				cur_st_len = len(self.station_list)
-				if new_search:
-					try:
-						to_print = list(getter(cur_st_len) or [])
-					except Exception as e:
-						_print_error("Search failed: {}".format(e))
-						if self._debug:
-							traceback.print_exc()
-						return None
-					if not to_print:
-						if cur_st_len == 0:
-							_print_error("Nothing found")
-							return None
-						print(app_msg_color("No more results."))
-						return None
-					self.station_list += to_print
-				else:
-					if cur_st_len==0:
-						_print_error("Nothing found")
-						raise Exception("Nothing found")
-					elif cur_st_len==1 and auto_select_single:
-						return self.station_list[0]
-					to_print = self.station_list
 
-				for i, s in enumerate(to_print):
-					idx = i
-					if new_search:
-						idx += cur_st_len
-					print("\t", app_msg_color(str(idx)), ")", s.name)
-
-				choice_msg = "Choice: "
-				if not is_playing:
-					choice_msg = f"Choice {app_msg_color('(default 0)')}: "
-				choice = input(choice_msg).strip().lower()
-				if choice == 'b':
+	def _select_station(self, stations, getter=None):
+		is_playing = self.station is not None and self.station.is_playing()
+		prompt = "Choice: " if is_playing else f"Choice {app_msg_color('(default 0)')}: "
+		while True:
+			start = 0
+			if getter is not None:
+				start = len(stations)
+				try:
+					page = list(getter(start) or [])
+				except Exception as e:
+					_print_error("Search failed: {}".format(e))
+					if self._debug:
+						traceback.print_exc()
 					return None
-				if choice == '' and not is_playing:
-					choice_index = 0 # default choice if not playing anything
-				elif choice == 'm' and new_search:
-					continue # calls getter again
-				else:
-					choice_index = _parse_choice(choice, len(self.station_list))
-				if choice_index is None:
-					_print_error("Invalid choice!")
-					raise Exception("Invalid choice!")
-				return self.station_list[choice_index]
-		except Exception as e:
-			if self._debug: print(e)
-		return None
+				if not page:
+					if not stations:
+						_print_error("Nothing found")
+						return None
+					print(app_msg_color("No more results."))
+					getter = None
+				stations.extend(page)
+
+			for i in range(start, len(stations)):
+				print("\t", app_msg_color(str(i)), ")", stations[i].name)
+
+			choice = input(prompt).strip().lower()
+			if choice == 'b':
+				return None
+			if choice == 'm' and getter is not None:
+				continue
+			if choice == '' and not is_playing:
+				return stations[0]
+			index = _parse_choice(choice, len(stations))
+			if index is None:
+				_print_error("Invalid choice!")
+				return None
+			return stations[index]
 
 
 	def add_to_playlist(self):
@@ -512,7 +536,10 @@ class iHeart_CLI(iHeart):
 				new_pl = input("Name the new playlist: ").strip()
 				if new_pl:
 					separators = {os.path.sep, os.path.altsep, '/', '\\'} - {None}
-					if new_pl in ('.', '..') or any(separator in new_pl for separator in separators):
+					if (
+						new_pl in ('.', '..')
+						or any(separator in new_pl for separator in separators)
+					):
 						_print_error("Playlist name cannot contain path separators")
 						return None
 					self.store.add_to_playlist(playlist_name=new_pl, track=self.station)
@@ -547,6 +574,7 @@ class iHeart_CLI(iHeart):
 		if not isinstance(self.station, LocalPlaylist) or self.station.now_playing_id is None: # only works if current station is a playlist
 			return None
 		try:
+			cur_track_id = self.station.now_playing_id
 			choice = input(app_msg_color(f"Delete current track from '{self.station.name}'? (y/n/b): ")).strip().lower()
 			if choice == 'b':
 				return None
@@ -555,18 +583,28 @@ class iHeart_CLI(iHeart):
 				return None
 
 			if choice == 'y':
-				print(app_critical_color("- {}".format(self.station.name)))
-				cur_track_id = self.station.now_playing_id
-				if len(self.station.track_list) == 1:
-					self.station.stop()
-				else:
-					self.station.forward() # first move to next track since we'll be deleting current track
+				if self.station.now_playing_id != cur_track_id:
+					_print_error("Track changed. Deletion cancelled.")
+					return None
 				self.store.delete_from_playlist_by_id(playlist_name=self.station.name, track_id=cur_track_id)
-				self.station.remove_track(cur_track_id)
-				if not self.station.track_list:
+				print(app_critical_color("- {}".format(self.station.name)))
+				playlist = self.station
+				try:
+					if len(playlist.track_list) > 1:
+						playlist.forward()
+				except Exception as e:
+					_print_error("Could not play the next track: {}".format(e))
+					self._stop_station(playlist)
+					self.station = None
+				finally:
+					playlist.remove_track(cur_track_id)
+				if not playlist.track_list:
+					self._stop_station(playlist)
 					self.station = None
 		except Exception as e:
-			if self._debug: print(e)
+			_print_error("Playlist update failed: {}".format(e))
+			if self._debug:
+				traceback.print_exc()
 		return None
 
 
@@ -606,7 +644,11 @@ class iHeart_CLI(iHeart):
 
 	def get_command(self):
 		cmd = getch().lower()
+		if not cmd:
+			return 'exit'
 		if isinstance(cmd, bytes): cmd = cmd.decode('utf-8', errors='ignore')
+		if cmd in ('\x03', '\x04'): # Ctrl-C and Ctrl-D in raw mode
+			return 'exit'
 		return (self.CONTROLS.get(cmd) or '').lower()
 
 
@@ -644,7 +686,11 @@ class iHeart_CLI(iHeart):
 					self.store.update_last_played(self.station)
 					continue # This will restart the while loop to make sure everything is setup correctly
 
-				while True: # start key-press loop
+				# Cancelling a picker should leave playback (including pause) alone.
+				while new_station is None:
+					# show_time(True) installs a fresh callback. Remove the previous
+					# callback first so repeated key presses do not multiply output.
+					self.station.show_time(False)
 					self.station.show_time(True)
 					cmd = self.get_command()
 					wipeline()
@@ -664,7 +710,6 @@ class iHeart_CLI(iHeart):
 					elif cmd == 'change-category':
 						self.station.show_time(False)
 						new_station = self.station_picker(force=False)
-						break
 
 					elif cmd == 'back-to-menu':
 						self.station.show_time(False)
@@ -676,7 +721,6 @@ class iHeart_CLI(iHeart):
 					elif cmd == 'choose-live-preset':
 						self.station.show_time(False)
 						new_station = self.choose_live_preset()
-						break
 
 					elif cmd == 'pause-play':
 						if self.station.is_playing():
@@ -688,7 +732,7 @@ class iHeart_CLI(iHeart):
 					elif cmd == 'list-playlist-tracks': # Only for playlist mode
 						print(self.station)
 						print("[", end="")
-						print(*["\n\t{}. {}".format(i+1,t) for i,t in enumerate(self.station.track_list)])
+						print(*["\n\t{}. {}".format(i,t) for i,t in enumerate(self.station.track_list)])
 						print("]")
 
 					elif cmd == 'jump-to-track': # Only for playlist mode
@@ -698,12 +742,10 @@ class iHeart_CLI(iHeart):
 					elif cmd == 'list-last-search': # No search when in playlists
 						self.station.show_time(False)
 						new_station = self.list_current_stations()
-						break
 
 					elif cmd == 'search-station': # No search when in playlists
 						self.station.show_time(False)
 						new_station = self.search_stations(category=self.category)
-						break
 
 					elif cmd == 'shuffle-playlist-toggle':
 						self.station.toggle_shuffle()
@@ -742,10 +784,6 @@ class iHeart_CLI(iHeart):
 						if self.station is None:
 							input_category, search_term = None, None
 							break
-		except:
-			if self._debug:
-				traceback.print_exc()
-			raise
 		finally:
 			station = self.station
 			self.station = None
@@ -839,15 +877,16 @@ def main():
 				radio.station.toggle_shuffle()
 		radio.run_cli(search_tuple=(category, search_term))
 
+	except EOFError:
+		print()
 	except KeyboardInterrupt:
 		print("KeyboardInterrupt")
 	except ExitException as e:
 		print(e)
 	except Exception:
-		print("error occured. use --debug flag to print error details")
+		print("An error occurred. Use --debug to print error details.")
 		if args.debug:
 			traceback.print_exc()
-			# print(e)
 		return 1
 	return 0
 

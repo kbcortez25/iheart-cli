@@ -133,6 +133,9 @@ class VLCPlayer(object):
 		parent = os.path.dirname(output_path)
 		if parent:
 			os.makedirs(parent, exist_ok=True)
+		# VLC's sout parser treats braces and backslashes as syntax.  The
+		# generated filenames are controlled by the CLI, but escaping here also
+		# keeps this method safe for callers that provide their own path.
 		destination = output_path.replace('\\', '\\\\').replace('}', '\\}')
 		media = self.inst.media_new(self.mrl)
 		media.add_option(
@@ -178,6 +181,7 @@ class VLCPlayer(object):
 			self.inst = None
 		self._manager = None
 		self._play_start_time = None
+		self._paused = False
 		self._paused_at = None
 		self._total_paused_time = 0
 

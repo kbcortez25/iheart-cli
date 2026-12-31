@@ -40,17 +40,13 @@ class LocalPlaylist(TrackListStation):
 		if self.shuffle:
 			random.shuffle(self.tracks_to_play) # shuffle playlist
 		else: # shuffle off
-			# if there is a song playing in shuffle mode,
-			# rotate tracklist such that the playlist continues from the current track
-			current_idx = 0
-			if self.now_playing_id is not None:
-				for i, t in enumerate(self.track_list):
-					if t.id==self.now_playing_id:
-						current_idx = i
-						break
-
-			self.tracks_to_play = self.track_list.copy() # make copy of original track list
-			self.tracks_to_play.rotate(-1*current_idx) # rotate left to current track
+			self.tracks_to_play = self.track_list.copy()
+		# iter_tracks rotates once after yielding the current track.
+		if self.now_playing_id is not None:
+			for i, track in enumerate(self.tracks_to_play):
+				if track.id == self.now_playing_id:
+					self.tracks_to_play.rotate(-i)
+					break
 
 	def jump_to(self, idx):
 		if idx < len(self.track_list):
